@@ -1,0 +1,1152 @@
+"""
+Version: 2.0
+Author: Dr. Milad Sharafi
+Date: 04/01/2026
+"""
+
+import os
+import gc
+import json
+import yaml
+import pickle
+import numpy as np
+import pandas as pd
+import tensorflow as tf
+from math import sqrt
+from scipy.stats import pearsonr
+from sklearn.preprocessing import StandardScaler
+from sklearn.model_selection import train_test_split, RepeatedKFold
+from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+from tensorflow.keras.models import Model, load_model
+from tensorflow.keras.layers import (
+    Input, Conv1D, BatchNormalization, Dropout, GRU, Bidirectional,
+    GlobalAveragePooling1D, GlobalMaxPooling1D, Concatenate, Dense,
+    Activation, Add, ReLU, Layer
+)
+from tensorflow.keras.optimizers import Adam
+from tensorflow.keras.callbacks import (
+    EarlyStopping, ReduceLROnPlateau, ModelCheckpoint, CSVLogger
+)
+from tensorflow.keras.regularizers import l2
+from tensorflow.keras import backend as K
+import matplotlib.pyplot as plt
+import seaborn as sns
+from datetime import datetime
+import warnings
+warnings.filterwarnings('ignore')
+
+# CONFIGURATION
+CONFIG = {
+    'seed': 42,
+    'data': {
+        'file': 'Train1.xlsx',
+        'target_column': 'TN',
+        'test_size': 0.15,
+        'val_size': 0.15
+    },
+    'ivmd': {
+        'K': 3,
+        'alpha': 2000,
+        'tau': 0.1,
+        'max_iter': 50,
+        'tol': 1e-7,
+        'use_on_predictors': True  # NEW: apply IVMD on predictors too
+    },
+    'goa': {
+        'n_agents': 20,
+        'max_iter': 50,
+        'c_min': 1e-5,
+        'c_max': 1.0,
+        'perturbation_scale': 0.05,
+        'patience': 10,
+        'use_for_hyperparams': True,  # NEW: optimize hyperparameters, not weights
+        'hyperparam_bounds': {
+            'learning_rate': [1e-5, 1e-2],
+            'dropout_rate': [0.1, 0.5],
+            'filters': [16, 64],
+            'gru_units': [16, 64]
+        }
+    },
+    'model': {
+        'timesteps': 10,
+        'filters': 32,
+        'kernel_size': 3,
+        'gru_units': 32,
+        'dropout_rate': 0.2,
+        'learning_rate': 1e-3,
+        'l2_reg': 1e-4,
+        'batch_size': 32,
+        'epochs': 300
+    },
+    'cv': {
+        'n_splits': 5,
+        'n_repeats': 3,  # NEW: Repeated CV
+        'n_bootstrap': 100  # NEW: Bootstrap uncertainty
+    },
+    'training': {
+        'early_stopping_patience': 30,
+        'reduce_lr_patience': 15,
+        'min_lr': 1e-6
+    },
+    'saving': {
+        'models_dir': 'saved_models',
+        'logs_dir': 'training_logs',
+        'results_dir': 'results',
+        'figures_dir': 'figures'
+    }
+}
+
+# Create directories
+for dir_name in [CONFIG['saving']['models_dir'], CONFIG['saving']['logs_dir'],
+                 CONFIG['saving']['results_dir'], CONFIG['saving']['figures_dir']]:
+    os.makedirs(dir_name, exist_ok=True)
+
+# 1. IMPROVED VMD ON PREDICTORS
+class IVMD_Predictor:
+    """
+    IVMD applied to each predictor time series separately
+    """
+
+    def __init__(self, K=3, alpha=2000, tau=0.1, max_iter=50, tol=1e-7):
+        self.K = K
+        self.alpha = alpha
+        self.tau = tau
+        self.max_iter = max_iter
+        self.tol = tol
+        self.ivmd_models = {}
+        self.fitted = False
+        self.convergence_history = {}
+
+    def _decompose_single(self, signal, name=''):
+        """Decompose a single signal using VMD"""
+        signal = np.asarray(signal, dtype=np.float64).flatten()
+        N = len(signal)
+
+        if N < 10:
+            return np.zeros((N, self.K))
+
+        f_hat = np.fft.fft(signal)
+        freqs = np.fft.fftfreq(N)
+
+        u_hat = np.zeros((self.K, N), dtype=np.complex128)
+        omega = np.linspace(0, 0.5, self.K)
+        lambda_hat = np.zeros(N, dtype=np.complex128)
+
+        conv_history = []
+
+        for iteration in range(self.max_iter):
+            u_hat_old = u_hat.copy()
+
+            for k in range(self.K):
+                sum_others = np.sum(u_hat, axis=0) - u_hat[k, :]
+                kernel = 1.0 + self.alpha * (2.0 * np.pi * (freqs - omega[k])) ** 2
+                u_hat[k, :] = (f_hat - sum_others - lambda_hat / 2.0) / kernel
+
+            for k in range(self.K):
+                power = np.abs(u_hat[k, :]) ** 2
+                if np.sum(power) > 1e-12:
+                    omega[k] = np.sum(freqs * power) / np.sum(power)
+                    omega[k] = np.clip(omega[k], -0.5, 0.5)
+
+            lambda_hat = lambda_hat + self.tau * (np.sum(u_hat, axis=0) - f_hat)
+
+            convergence = np.sum(np.abs(u_hat - u_hat_old) ** 2) / (np.sum(np.abs(u_hat_old) ** 2) + 1e-12)
+            conv_history.append(convergence)
+
+            if convergence < self.tol:
+                break
+
+        modes = np.real(np.fft.ifft(u_hat, axis=1)).T
+
+        # Normalize modes
+        for k in range(self.K):
+            mode_k = modes[:, k]
+            if np.std(mode_k) > 1e-12:
+                modes[:, k] = (mode_k - np.mean(mode_k)) / np.std(mode_k)
+
+        if name:
+            self.convergence_history[name] = conv_history
+
+        return modes
+
+    def fit_transform(self, X, feature_names=None):
+        """
+        Apply IVMD to each predictor column
+
+        Parameters:
+        -----------
+        X : ndarray (samples, features)
+            Predictor matrix
+        feature_names : list
+            Names of features (for logging)
+
+        Returns:
+        --------
+        X_augmented : ndarray
+            Augmented feature matrix with VMD modes
+        """
+        X = np.asarray(X)
+        n_samples, n_features = X.shape
+
+        if feature_names is None:
+            feature_names = [f'feature_{i}' for i in range(n_features)]
+
+        X_augmented = []
+
+        for i in range(n_features):
+            signal = X[:, i]
+            modes = self._decompose_single(signal, name=feature_names[i])
+            X_augmented.append(modes)
+
+        # Stack all modes horizontally
+        X_augmented = np.hstack(X_augmented)
+        self.fitted = True
+
+        return X_augmented
+
+# 2. TCN RESIDUAL BLOCK
+def tcn_residual_block(x, filters, kernel_size=3, dilation_rate=1, dropout_rate=0.2, l2_reg=1e-4):
+    """
+    True TCN residual block:
+    Conv1D → BN → ReLU → Conv1D → BN → ReLU → Add (residual)
+    """
+    # First convolution
+    conv1 = Conv1D(
+        filters=filters,
+        kernel_size=kernel_size,
+        padding='causal',
+        dilation_rate=dilation_rate,
+        kernel_regularizer=l2(l2_reg),
+        name=f'tcn_conv1_d{dilation_rate}'
+    )(x)
+    bn1 = BatchNormalization(name=f'tcn_bn1_d{dilation_rate}')(conv1)
+    relu1 = Activation('relu', name=f'tcn_relu1_d{dilation_rate}')(bn1)
+    dropout1 = Dropout(dropout_rate, name=f'tcn_dropout1_d{dilation_rate}')(relu1)
+
+    # Second convolution
+    conv2 = Conv1D(
+        filters=filters,
+        kernel_size=kernel_size,
+        padding='causal',
+        dilation_rate=dilation_rate,
+        kernel_regularizer=l2(l2_reg),
+        name=f'tcn_conv2_d{dilation_rate}'
+    )(dropout1)
+    bn2 = BatchNormalization(name=f'tcn_bn2_d{dilation_rate}')(conv2)
+    relu2 = Activation('relu', name=f'tcn_relu2_d{dilation_rate}')(bn2)
+
+    # Residual connection (1x1 conv if dimensions mismatch)
+    if x.shape[-1] != filters:
+        shortcut = Conv1D(
+            filters=filters,
+            kernel_size=1,
+            padding='same',
+            name=f'tcn_shortcut_d{dilation_rate}'
+        )(x)
+    else:
+        shortcut = x
+
+    # Add residual
+    add = Add(name=f'tcn_add_d{dilation_rate}')([relu2, shortcut])
+    output = Activation('relu', name=f'tcn_output_d{dilation_rate}')(add)
+    output = Dropout(dropout_rate, name=f'tcn_dropout_final_d{dilation_rate}')(output)
+
+    return output
+
+# 3. ATTTCN-BIGRU WITH TRUE RESIDUAL BLOCKS
+def build_model(input_shape, filters=32, kernel_size=3, gru_units=32,
+                dropout_rate=0.2, learning_rate=1e-3, l2_reg=1e-4):
+    """
+    Build AttTCN-BiGRU with true residual TCN blocks
+    """
+    inputs = Input(shape=input_shape, name='input')
+
+    # TCN with 3 residual blocks (dilation rates: 1, 2, 4)
+    tcn_out = tcn_residual_block(
+        inputs, filters=filters, kernel_size=kernel_size,
+        dilation_rate=1, dropout_rate=dropout_rate, l2_reg=l2_reg
+    )
+
+    tcn_out = tcn_residual_block(
+        tcn_out, filters=filters, kernel_size=kernel_size,
+        dilation_rate=2, dropout_rate=dropout_rate, l2_reg=l2_reg
+    )
+
+    tcn_out = tcn_residual_block(
+        tcn_out, filters=filters, kernel_size=kernel_size,
+        dilation_rate=4, dropout_rate=dropout_rate, l2_reg=l2_reg
+    )
+
+    # Temporal Attention
+    class TemporalAttention(Layer):
+        def __init__(self, **kwargs):
+            super(TemporalAttention, self).__init__(**kwargs)
+
+        def build(self, input_shape):
+            self.W = self.add_weight(
+                name='att_weight',
+                shape=(input_shape[-1], 1),
+                initializer='glorot_uniform',
+                trainable=True,
+                regularizer=l2(l2_reg)
+            )
+            self.b = self.add_weight(
+                name='att_bias',
+                shape=(input_shape[1], 1),
+                initializer='zeros',
+                trainable=True
+            )
+            super(TemporalAttention, self).build(input_shape)
+
+        def call(self, x):
+            e = K.tanh(K.dot(x, self.W) + self.b)
+            e = K.squeeze(e, axis=-1)
+            alpha = K.softmax(e)
+            alpha = K.expand_dims(alpha, axis=-1)
+            return x * alpha
+
+    attended = TemporalAttention(name='temporal_attention')(tcn_out)
+
+    # Bidirectional GRU
+    bigru1 = Bidirectional(
+        GRU(gru_units, return_sequences=True, dropout=dropout_rate,
+            kernel_regularizer=l2(l2_reg), name='gru1'),
+        name='bidirectional_gru1'
+    )(attended)
+
+    bigru2 = Bidirectional(
+        GRU(gru_units // 2, return_sequences=True, dropout=dropout_rate,
+            kernel_regularizer=l2(l2_reg), name='gru2'),
+        name='bidirectional_gru2'
+    )(bigru1)
+
+    # Multi-scale pooling
+    avg_pool = GlobalAveragePooling1D(name='global_avg_pool')(bigru2)
+    max_pool = GlobalMaxPooling1D(name='global_max_pool')(bigru2)
+    tcn_avg_pool = GlobalAveragePooling1D(name='tcn_avg_pool')(tcn_out)
+
+    combined = Concatenate(name='feature_concat')([avg_pool, max_pool, tcn_avg_pool])
+
+    # Dense layers
+    dense1 = Dense(32, activation='relu', kernel_regularizer=l2(l2_reg), name='dense1')(combined)
+    dense1 = BatchNormalization(name='bn_dense1')(dense1)
+    dense1 = Dropout(dropout_rate, name='dropout_dense1')(dense1)
+
+    dense2 = Dense(16, activation='relu', kernel_regularizer=l2(l2_reg), name='dense2')(dense1)
+    dense2 = BatchNormalization(name='bn_dense2')(dense2)
+    dense2 = Dropout(dropout_rate / 2, name='dropout_dense2')(dense2)
+
+    outputs = Dense(1, name='output')(dense2)
+
+    model = Model(inputs=inputs, outputs=outputs, name='AttTCN_BiGRU')
+
+    optimizer = Adam(learning_rate=learning_rate, clipnorm=1.0)
+    model.compile(optimizer=optimizer, loss='mse', metrics=['mae'])
+
+    return model
+
+# 4. GOA FOR HYPERPARAMETER OPTIMIZATION (UPDATED)
+class GOA_Hyperopt:
+    """
+    GOA for hyperparameter optimization (NOT weight optimization)
+    """
+
+    def __init__(self, n_agents=20, max_iter=50, c_min=1e-5, c_max=1.0,
+                 patience=10, bounds=None):
+        self.n_agents = n_agents
+        self.max_iter = max_iter
+        self.c_min = c_min
+        self.c_max = c_max
+        self.patience = patience
+        self.bounds = bounds or {
+            'learning_rate': [1e-5, 1e-2],
+            'dropout_rate': [0.1, 0.5],
+            'filters': [16, 64],
+            'gru_units': [16, 64]
+        }
+        self.best_hyperparams = None
+        self.best_fitness = np.inf
+        self.convergence_history = []
+        self.population_history = []
+
+    def _decode_agent(self, agent):
+        """Decode agent positions to hyperparameters"""
+        # Continuous values
+        lr = np.exp(np.clip(agent[0], np.log(self.bounds['learning_rate'][0]),
+                            np.log(self.bounds['learning_rate'][1])))
+        dropout = np.clip(agent[1], self.bounds['dropout_rate'][0],
+                          self.bounds['dropout_rate'][1])
+        filters = int(np.clip(agent[2], self.bounds['filters'][0],
+                              self.bounds['filters'][1]))
+        gru_units = int(np.clip(agent[3], self.bounds['gru_units'][0],
+                                self.bounds['gru_units'][1]))
+
+        return {
+            'learning_rate': lr,
+            'dropout_rate': dropout,
+            'filters': filters,
+            'gru_units': gru_units
+        }
+
+    def _evaluate_fitness(self, hyperparams, X_train, y_train, X_val, y_val, timesteps):
+        """Evaluate model with given hyperparameters"""
+        try:
+            model = build_model(
+                input_shape=(timesteps, X_train.shape[2]),
+                filters=hyperparams['filters'],
+                gru_units=hyperparams['gru_units'],
+                dropout_rate=hyperparams['dropout_rate'],
+                learning_rate=hyperparams['learning_rate'],
+                l2_reg=1e-4
+            )
+
+            early_stop = EarlyStopping(
+                monitor='val_loss',
+                patience=10,
+                restore_best_weights=True,
+                verbose=0
+            )
+
+            history = model.fit(
+                X_train, y_train,
+                validation_data=(X_val, y_val),
+                epochs=50,
+                batch_size=32,
+                callbacks=[early_stop],
+                verbose=0
+            )
+
+            best_val_loss = min(history.history['val_loss'])
+
+            # Clean up
+            K.clear_session()
+            tf.keras.backend.clear_session()
+            gc.collect()
+
+            return best_val_loss
+        except Exception as e:
+            print(f"  Error evaluating hyperparams: {e}")
+            return np.inf
+
+    def optimize(self, X_train, y_train, X_val, y_val, timesteps, verbose=0):
+        """Run GOA for hyperparameter optimization"""
+
+        # Initialize agents in log-space for learning rate
+        n_params = len(self.bounds)
+
+        # Random initialization
+        population = []
+        for _ in range(self.n_agents):
+            agent = []
+            for key, (low, high) in self.bounds.items():
+                if key == 'learning_rate':
+                    # Log-uniform sampling
+                    agent.append(np.random.uniform(np.log(low), np.log(high)))
+                else:
+                    agent.append(np.random.uniform(low, high))
+            population.append(np.array(agent))
+
+        # Evaluate initial population
+        fitness = np.zeros(self.n_agents)
+        for i, agent in enumerate(population):
+            hyperparams = self._decode_agent(agent)
+            fitness[i] = self._evaluate_fitness(
+                hyperparams, X_train, y_train, X_val, y_val, timesteps
+            )
+            if verbose:
+                print(f"  Agent {i+1}/{self.n_agents}: fitness = {fitness[i]:.6f}")
+
+        # Find best
+        best_idx = np.argmin(fitness)
+        best_agent = population[best_idx].copy()
+        self.best_fitness = fitness[best_idx]
+        self.best_hyperparams = self._decode_agent(best_agent)
+        self.convergence_history.append(self.best_fitness)
+
+        if verbose:
+            print(f"  Initial best fitness: {self.best_fitness:.6f}")
+            print(f"  Best hyperparams: {self.best_hyperparams}")
+
+        no_improvement = 0
+
+        # GOA main loop
+        for iteration in range(self.max_iter):
+            c = self.c_max - iteration * ((self.c_max - self.c_min) / self.max_iter)
+
+            new_population = []
+            new_fitness = np.zeros(self.n_agents)
+
+            for i in range(self.n_agents):
+                # Social interaction
+                social = np.zeros(n_params)
+
+                for j in range(self.n_agents):
+                    if i != j:
+                        dist = np.linalg.norm(population[i] - population[j]) + 1e-12
+
+                        if dist < 2.079:
+                            s = -(0.5 * np.exp(-dist/1.5) - np.exp(-dist))
+                        else:
+                            s = 0.5 * np.exp(-dist/1.5) - np.exp(-dist)
+
+                        social += c * s * (population[j] - population[i]) / dist
+
+                # Gravity towards best
+                r1 = np.random.random()
+                gravity = c * r1 * (best_agent - population[i])
+
+                # Wind (random exploration)
+                r2 = np.random.random()
+                wind = c * r2 * np.random.randn(n_params) * 0.1
+
+                # Update position
+                new_agent = population[i] + social + gravity + wind
+
+                # Clip to bounds
+                for j, (key, (low, high)) in enumerate(self.bounds.items()):
+                    if key == 'learning_rate':
+                        new_agent[j] = np.clip(new_agent[j], np.log(low), np.log(high))
+                    else:
+                        new_agent[j] = np.clip(new_agent[j], low, high)
+
+                new_population.append(new_agent)
+
+                # Evaluate
+                hyperparams = self._decode_agent(new_agent)
+                new_fitness[i] = self._evaluate_fitness(
+                    hyperparams, X_train, y_train, X_val, y_val, timesteps
+                )
+
+                if new_fitness[i] < self.best_fitness:
+                    self.best_fitness = new_fitness[i]
+                    best_agent = new_agent.copy()
+                    self.best_hyperparams = self._decode_agent(new_agent)
+                    no_improvement = 0
+                    if verbose:
+                        print(f"  Iter {iteration+1}: Improved! fitness = {self.best_fitness:.6f}")
+                else:
+                    no_improvement += 1
+
+            population = new_population
+            fitness = new_fitness
+            self.convergence_history.append(self.best_fitness)
+            self.population_history.append(population.copy())
+
+            if no_improvement >= self.patience:
+                if verbose:
+                    print(f"  Early stopping at iteration {iteration+1}")
+                break
+
+        if verbose:
+            print(f"\n  GOA Complete!")
+            print(f"  Best fitness: {self.best_fitness:.6f}")
+            print(f"  Best hyperparams: {self.best_hyperparams}")
+
+        return self.best_hyperparams
+
+# 5. REPEATED CROSS-VALIDATION WITH BOOTSTRAP (NEW)
+def repeated_cv_with_bootstrap(X, y, preprocessor, n_splits=5, n_repeats=3,
+                                n_bootstrap=100, config=None):
+    """
+    Perform Repeated CV with Bootstrap uncertainty estimation
+    """
+    print("\n" + "="*70)
+    print("REPEATED CROSS-VALIDATION WITH BOOTSTRAP")
+    print("="*70)
+
+    if config is None:
+        config = CONFIG
+
+    rkf = RepeatedKFold(n_splits=n_splits, n_repeats=n_repeats, random_state=config['seed'])
+
+    cv_results = {
+        'rmse': [], 'mae': [], 'nse': [], 'willmott_d': [],
+        'r2': [], 'pbias': [], 'rsr': []
+    }
+
+    fold_results = []
+    fold_no = 1
+
+    for train_idx, val_idx in rkf.split(X):
+        print(f"\nFold {fold_no}/{n_splits * n_repeats}")
+
+        X_train, X_val = X[train_idx], X[val_idx]
+        y_train, y_val = y[train_idx], y[val_idx]
+
+        # Fit preprocessor on training data only
+        preprocessor.fit(X_train, y_train)
+        X_train_seq, y_train_seq = preprocessor.transform(X_train, y_train)
+        X_val_seq, y_val_seq = preprocessor.transform(X_val, y_val)
+
+        # Build model
+        model = build_model(
+            input_shape=(X_train_seq.shape[1], X_train_seq.shape[2]),
+            filters=config['model']['filters'],
+            gru_units=config['model']['gru_units'],
+            dropout_rate=config['model']['dropout_rate'],
+            learning_rate=config['model']['learning_rate'],
+            l2_reg=1e-4
+        )
+
+        # Train
+        callbacks = [
+            EarlyStopping(monitor='val_loss', patience=30, restore_best_weights=True, verbose=0),
+            ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=15, min_lr=1e-6, verbose=0)
+        ]
+
+        history = model.fit(
+            X_train_seq, y_train_seq,
+            validation_data=(X_val_seq, y_val_seq),
+            epochs=config['model']['epochs'],
+            batch_size=config['model']['batch_size'],
+            callbacks=callbacks,
+            verbose=0
+        )
+
+        # Predict
+        y_pred = model.predict(X_val_seq, verbose=0).ravel()
+
+        # Inverse transform
+        y_val_orig = preprocessor.scaler_Y.inverse_transform(y_val_seq.reshape(-1, 1)).ravel()
+        y_pred_orig = preprocessor.scaler_Y.inverse_transform(y_pred.reshape(-1, 1)).ravel()
+
+        # Metrics
+        metrics = calculate_metrics(y_val_orig, y_pred_orig)
+
+        for key in cv_results.keys():
+            if key in metrics:
+                cv_results[key].append(metrics[key])
+
+        fold_results.append({
+            'fold': fold_no,
+            'metrics': metrics,
+            'epochs': len(history.history['loss'])
+        })
+
+        print(f"  RMSE: {metrics['RMSE']:.4f}, NSE: {metrics['NSE']:.4f}, R2: {metrics['R2']:.4f}")
+
+        fold_no += 1
+
+        # Clean up
+        K.clear_session()
+        tf.keras.backend.clear_session()
+        gc.collect()
+
+    # Calculate statistics
+    print("\n" + "-"*50)
+    print("CV SUMMARY STATISTICS")
+    print("-"*50)
+
+    cv_summary = {}
+    for key, values in cv_results.items():
+        if values:
+            mean_val = np.mean(values)
+            std_val = np.std(values)
+            ci_lower = np.percentile(values, 2.5)
+            ci_upper = np.percentile(values, 97.5)
+
+            cv_summary[key] = {
+                'mean': mean_val,
+                'std': std_val,
+                'ci_2.5': ci_lower,
+                'ci_97.5': ci_upper
+            }
+
+            print(f"{key:>12}: {mean_val:.4f} ± {std_val:.4f}  [95% CI: {ci_lower:.4f}, {ci_upper:.4f}]")
+
+    # Bootstrap uncertainty
+    print("\n" + "-"*50)
+    print(f"BOOTSTRAP UNCERTAINTY (n={n_bootstrap})")
+    print("-"*50)
+
+    bootstrap_metrics = {key: [] for key in cv_results.keys()}
+
+    for b in range(n_bootstrap):
+        # Resample with replacement
+        n_samples = len(cv_results['rmse'])
+        indices = np.random.choice(n_samples, n_samples, replace=True)
+
+        for key in cv_results.keys():
+            if cv_results[key]:
+                bootstrap_metrics[key].append(np.mean([cv_results[key][i] for i in indices]))
+
+    for key in bootstrap_metrics.keys():
+        if bootstrap_metrics[key]:
+            mean_bs = np.mean(bootstrap_metrics[key])
+            std_bs = np.std(bootstrap_metrics[key])
+            ci_bs_lower = np.percentile(bootstrap_metrics[key], 2.5)
+            ci_bs_upper = np.percentile(bootstrap_metrics[key], 97.5)
+
+            print(f"{key:>12}: {mean_bs:.4f} ± {std_bs:.4f}  [95% CI: {ci_bs_lower:.4f}, {ci_bs_upper:.4f}]")
+
+    return cv_summary, fold_results
+
+# 6. EVALUATION METRICS
+def calculate_metrics(y_true, y_pred):
+    """Comprehensive evaluation metrics"""
+    y_true = np.asarray(y_true, dtype=np.float64).flatten()
+    y_pred = np.asarray(y_pred, dtype=np.float64).flatten()
+
+    mask = np.isfinite(y_true) & np.isfinite(y_pred)
+    y_true = y_true[mask]
+    y_pred = y_pred[mask]
+
+    n = len(y_true)
+    if n < 2:
+        return {key: 0.0 for key in ['RMSE', 'MAE', 'R', 'R2', 'NSE', 'KGE',
+                                     'NRMSE', 'Willmott_d', 'PBIAS', 'RSR', 'MAPE']}
+
+    rmse = sqrt(mean_squared_error(y_true, y_pred))
+    mae = mean_absolute_error(y_true, y_pred)
+
+    try:
+        r, _ = pearsonr(y_true, y_pred)
+        r = 0.0 if not np.isfinite(r) else r
+    except:
+        r = 0.0
+
+    r2 = r2_score(y_true, y_pred)
+    y_mean = np.mean(y_true)
+    y_std = np.std(y_true)
+    y_range = np.max(y_true) - np.min(y_true)
+
+    nrmse = rmse / (y_range + 1e-12)
+    nse = 1 - (np.sum((y_true - y_pred) ** 2) / (np.sum((y_true - y_mean) ** 2) + 1e-12))
+
+    numerator = np.sum((y_pred - y_true) ** 2)
+    denominator = np.sum((np.abs(y_pred - y_mean) + np.abs(y_true - y_mean)) ** 2)
+    willmott_d = 1 - (numerator / (denominator + 1e-12))
+
+    sum_obs = np.sum(y_true)
+    pbias = 100 * np.sum(y_true - y_pred) / (sum_obs + 1e-12)
+    rsr = rmse / (y_std + 1e-12)
+
+    try:
+        pred_mean = np.mean(y_pred)
+        pred_std = np.std(y_pred)
+        r_kge = np.corrcoef(y_true, y_pred)[0, 1]
+        alpha = pred_std / (y_std + 1e-12)
+        beta = pred_mean / (y_mean + 1e-12)
+        kge = 1 - sqrt((r_kge - 1)**2 + (alpha - 1)**2 + (beta - 1)**2)
+    except:
+        kge = -np.inf
+
+    mask_mape = np.abs(y_true) > 1e-12
+    if np.any(mask_mape):
+        mape = np.mean(np.abs((y_true[mask_mape] - y_pred[mask_mape]) / y_true[mask_mape])) * 100
+    else:
+        mape = 0.0
+
+    return {
+        'RMSE': rmse, 'MAE': mae, 'R': r, 'R2': r2,
+        'NSE': nse, 'KGE': kge, 'NRMSE': nrmse,
+        'Willmott_d': willmott_d, 'PBIAS': pbias,
+        'RSR': rsr, 'MAPE': mape
+    }
+
+# 7. TIME SERIES PREPROCESSOR
+class TimeSeriesPreprocessor:
+    """
+    Time series preprocessing with IVMD on predictors
+    """
+
+    def __init__(self, timesteps=10, use_ivmd_on_predictors=True, ivmd_params=None):
+        self.timesteps = timesteps
+        self.use_ivmd_on_predictors = use_ivmd_on_predictors
+        self.ivmd_params = ivmd_params or {'K': 3, 'alpha': 2000, 'max_iter': 50, 'tol': 1e-7}
+        self.scaler_X = None
+        self.scaler_Y = None
+        self.ivmd_predictor = None
+        self.fitted = False
+        self.feature_names = None
+
+    def create_sequences(self, X, y):
+        """Create sliding window sequences"""
+        X = np.asarray(X)
+        y = np.asarray(y)
+
+        if len(X) < self.timesteps + 1:
+            self.timesteps = max(1, len(X) - 1)
+
+        X_seq, y_seq = [], []
+        for i in range(len(X) - self.timesteps + 1):
+            X_seq.append(X[i:i+self.timesteps])
+            y_seq.append(y[i+self.timesteps-1])
+
+        return np.array(X_seq), np.array(y_seq)
+
+    def fit(self, X, y):
+        """Fit preprocessor on training data"""
+        # Scale features
+        self.scaler_X = StandardScaler()
+        self.scaler_Y = StandardScaler()
+
+        X_scaled = self.scaler_X.fit_transform(X)
+        y_scaled = self.scaler_Y.fit_transform(y.reshape(-1, 1)).ravel()
+
+        # Apply IVMD on predictors if enabled
+        if self.use_ivmd_on_predictors:
+            self.ivmd_predictor = IVMD_Predictor(**self.ivmd_params)
+            X_augmented = self.ivmd_predictor.fit_transform(X_scaled)
+        else:
+            X_augmented = X_scaled
+
+        self.fitted = True
+        return self
+
+    def transform(self, X, y):
+        """Transform data"""
+        if not self.fitted:
+            raise ValueError("Preprocessor must be fitted first")
+
+        X_scaled = self.scaler_X.transform(X)
+        y_scaled = self.scaler_Y.transform(y.reshape(-1, 1)).ravel()
+
+        if self.use_ivmd_on_predictors:
+            X_augmented = self.ivmd_predictor.fit_transform(X_scaled)
+        else:
+            X_augmented = X_scaled
+
+        return self.create_sequences(X_augmented, y_scaled)
+
+# 8. PLOTTING FUNCTIONS
+def save_figures(history, goa_history, ivmd_convergence, y_true, y_pred, save_dir='figures'):
+    """Save all training and evaluation figures"""
+    os.makedirs(save_dir, exist_ok=True)
+
+    # 1. Training history
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+
+    axes[0].plot(history.history['loss'], label='Train Loss', linewidth=2)
+    axes[0].plot(history.history['val_loss'], label='Val Loss', linewidth=2)
+    axes[0].set_xlabel('Epoch')
+    axes[0].set_ylabel('Loss (MSE)')
+    axes[0].set_title('Training History')
+    axes[0].legend()
+    axes[0].grid(True, alpha=0.3)
+
+    axes[1].plot(history.history['mae'], label='Train MAE', linewidth=2)
+    axes[1].plot(history.history['val_mae'], label='Val MAE', linewidth=2)
+    axes[1].set_xlabel('Epoch')
+    axes[1].set_ylabel('MAE')
+    axes[1].set_title('MAE History')
+    axes[1].legend()
+    axes[1].grid(True, alpha=0.3)
+
+    plt.tight_layout()
+    plt.savefig(f'{save_dir}/training_history.png', dpi=300, bbox_inches='tight')
+    plt.close()
+
+    # 2. GOA convergence
+    if goa_history:
+        fig, ax = plt.subplots(figsize=(10, 6))
+        ax.plot(goa_history, marker='o', linewidth=2, markersize=4)
+        ax.set_xlabel('Iteration')
+        ax.set_ylabel('Best Fitness')
+        ax.set_title('GOA Convergence History')
+        ax.grid(True, alpha=0.3)
+        plt.tight_layout()
+        plt.savefig(f'{save_dir}/goa_convergence.png', dpi=300, bbox_inches='tight')
+        plt.close()
+
+    # 3. IVMD convergence
+    if ivmd_convergence:
+        fig, ax = plt.subplots(figsize=(10, 6))
+        for name, conv in ivmd_convergence.items():
+            ax.plot(conv, label=name, linewidth=2)
+        ax.set_xlabel('Iteration')
+        ax.set_ylabel('Convergence')
+        ax.set_title('IVMD Convergence History')
+        ax.legend()
+        ax.grid(True, alpha=0.3)
+        plt.tight_layout()
+        plt.savefig(f'{save_dir}/ivmd_convergence.png', dpi=300, bbox_inches='tight')
+        plt.close()
+
+    # 4. Predictions vs Actual
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+
+    # Scatter plot
+    axes[0].scatter(y_true, y_pred, alpha=0.5, s=10)
+    min_val = min(y_true.min(), y_pred.min())
+    max_val = max(y_true.max(), y_pred.max())
+    axes[0].plot([min_val, max_val], [min_val, max_val], 'r--', linewidth=2, label='Perfect')
+    axes[0].set_xlabel('Actual')
+    axes[0].set_ylabel('Predicted')
+    axes[0].set_title('Predictions vs Actual')
+    axes[0].legend()
+    axes[0].grid(True, alpha=0.3)
+
+    # Time series plot
+    axes[1].plot(y_true[:100], label='Actual', linewidth=2)
+    axes[1].plot(y_pred[:100], label='Predicted', linewidth=2, alpha=0.7)
+    axes[1].set_xlabel('Sample')
+    axes[1].set_ylabel('Value')
+    axes[1].set_title('Time Series (first 100 samples)')
+    axes[1].legend()
+    axes[1].grid(True, alpha=0.3)
+
+    plt.tight_layout()
+    plt.savefig(f'{save_dir}/predictions.png', dpi=300, bbox_inches='tight')
+    plt.close()
+
+    # 5. Residuals
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+
+    residuals = y_true - y_pred
+
+    axes[0].hist(residuals, bins=30, edgecolor='black', alpha=0.7)
+    axes[0].axvline(0, color='r', linestyle='--', linewidth=2)
+    axes[0].set_xlabel('Residual')
+    axes[0].set_ylabel('Frequency')
+    axes[0].set_title('Residual Distribution')
+    axes[0].grid(True, alpha=0.3)
+
+    axes[1].scatter(y_pred, residuals, alpha=0.5, s=10)
+    axes[1].axhline(0, color='r', linestyle='--', linewidth=2)
+    axes[1].set_xlabel('Predicted')
+    axes[1].set_ylabel('Residual')
+    axes[1].set_title('Residuals vs Predicted')
+    axes[1].grid(True, alpha=0.3)
+
+    plt.tight_layout()
+    plt.savefig(f'{save_dir}/residuals.png', dpi=300, bbox_inches='tight')
+    plt.close()
+
+    print(f"Figures saved to {save_dir}/")
+
+# 9. MAIN PIPELINE
+def main():
+    """Main execution pipeline"""
+
+    print("="*70)
+    print("IVMD-GOA-AttTCN-BiGRU v3.0 - Publication Ready")
+    print("="*70)
+    print(f"Started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+
+    # Save config
+    with open('config.yaml', 'w') as f:
+        yaml.dump(CONFIG, f, default_flow_style=False)
+    print("\n✅ Config saved to config.yaml")
+
+    # Load data
+    print("\n[1/6] Loading data...")
+    try:
+        data = pd.read_excel(CONFIG['data']['file'])
+        input_columns = [col for col in data.columns if col != CONFIG['data']['target_column']]
+        X = data[input_columns].values
+        y = data[CONFIG['data']['target_column']].values.ravel()
+        print(f"✅ Loaded {len(X)} samples from {CONFIG['data']['file']}")
+        print(f"   Features: {len(input_columns)}")
+    except FileNotFoundError:
+        print("⚠️  Data file not found. Generating sample data...")
+        np.random.seed(CONFIG['seed'])
+        n_samples = 1000
+        n_features = 10
+        X = np.random.randn(n_samples, n_features)
+        y = (X[:, 0]**2 + 0.5*X[:, 1] + 0.3*np.sin(X[:, 2]) +
+             0.1*X[:, 3]*X[:, 4] + 0.05*np.random.randn(n_samples))
+        y = np.abs(y) + 1
+
+    # Split data
+    print("\n[2/6] Splitting data...")
+    X_temp, X_test, y_temp, y_test = train_test_split(
+        X, y, test_size=CONFIG['data']['test_size'], random_state=CONFIG['seed']
+    )
+    X_train, X_val, y_train, y_val = train_test_split(
+        X_temp, y_temp, test_size=CONFIG['data']['val_size'] / (1 - CONFIG['data']['test_size']),
+        random_state=CONFIG['seed']
+    )
+    print(f"✅ Train: {len(X_train)}, Val: {len(X_val)}, Test: {len(X_test)}")
+
+    # Preprocess
+    print("\n[3/6] Preprocessing data...")
+    preprocessor = TimeSeriesPreprocessor(
+        timesteps=CONFIG['model']['timesteps'],
+        use_ivmd_on_predictors=CONFIG['ivmd']['use_on_predictors'],
+        ivmd_params={k: CONFIG['ivmd'][k] for k in ['K', 'alpha', 'max_iter', 'tol']}
+    )
+    preprocessor.fit(X_train, y_train)
+
+    X_train_seq, y_train_seq = preprocessor.transform(X_train, y_train)
+    X_val_seq, y_val_seq = preprocessor.transform(X_val, y_val)
+    X_test_seq, y_test_seq = preprocessor.transform(X_test, y_test)
+
+    print(f"✅ Sequence shape: {X_train_seq.shape}")
+    print(f"   Timesteps: {CONFIG['model']['timesteps']}")
+    print(f"   Features: {X_train_seq.shape[2]}")
+
+    # Hyperparameter Optimization with GOA
+    if CONFIG['goa']['use_for_hyperparams']:
+        print("\n[4/6] Hyperparameter Optimization with GOA...")
+
+        # Use a subset for faster optimization
+        n_subset = min(500, len(X_train_seq))
+        idx_subset = np.random.choice(len(X_train_seq), n_subset, replace=False)
+        X_train_sub = X_train_seq[idx_subset]
+        y_train_sub = y_train_seq[idx_subset]
+        X_val_sub = X_val_seq[:min(200, len(X_val_seq))]
+        y_val_sub = y_val_seq[:min(200, len(y_val_seq))]
+
+        goa = GOA_Hyperopt(
+            n_agents=CONFIG['goa']['n_agents'],
+            max_iter=CONFIG['goa']['max_iter'],
+            c_min=CONFIG['goa']['c_min'],
+            c_max=CONFIG['goa']['c_max'],
+            patience=CONFIG['goa']['patience'],
+            bounds=CONFIG['goa']['hyperparam_bounds']
+        )
+
+        best_hyperparams = goa.optimize(
+            X_train_sub, y_train_sub,
+            X_val_sub, y_val_sub,
+            timesteps=X_train_seq.shape[1],
+            verbose=1
+        )
+
+        print(f"\n✅ GOA Complete!")
+        print(f"   Best hyperparameters:")
+        for key, value in best_hyperparams.items():
+            print(f"     {key}: {value}")
+
+        # Update config with best hyperparameters
+        CONFIG['model']['learning_rate'] = best_hyperparams['learning_rate']
+        CONFIG['model']['dropout_rate'] = best_hyperparams['dropout_rate']
+        CONFIG['model']['filters'] = best_hyperparams['filters']
+        CONFIG['model']['gru_units'] = best_hyperparams['gru_units']
+
+        # Save GOA convergence
+        pd.DataFrame({
+            'iteration': range(len(goa.convergence_history)),
+            'best_fitness': goa.convergence_history
+        }).to_csv('goa_convergence.csv', index=False)
+
+    # Build final model with best hyperparameters
+    print("\n[5/6] Building final model...")
+    model = build_model(
+        input_shape=(X_train_seq.shape[1], X_train_seq.shape[2]),
+        filters=CONFIG['model']['filters'],
+        gru_units=CONFIG['model']['gru_units'],
+        dropout_rate=CONFIG['model']['dropout_rate'],
+        learning_rate=CONFIG['model']['learning_rate'],
+        l2_reg=1e-4
+    )
+
+    # Save model architecture
+    with open('model_architecture.txt', 'w') as f:
+        model.summary(print_fn=lambda x: f.write(x + '\n'))
+    print("✅ Model architecture saved to model_architecture.txt")
+
+    # Training callbacks
+    callbacks = [
+        EarlyStopping(
+            monitor='val_loss',
+            patience=CONFIG['training']['early_stopping_patience'],
+            restore_best_weights=True,
+            verbose=1
+        ),
+        ReduceLROnPlateau(
+            monitor='val_loss',
+            factor=0.5,
+            patience=CONFIG['training']['reduce_lr_patience'],
+            min_lr=CONFIG['training']['min_lr'],
+            verbose=1
+        ),
+        ModelCheckpoint(
+            'best_model.h5',
+            monitor='val_loss',
+            save_best_only=True,
+            verbose=1
+        ),
+        CSVLogger('training_log.csv')
+    ]
+
+    # Train
+    print("\n[6/6] Training final model...")
+    history = model.fit(
+        X_train_seq, y_train_seq,
+        validation_data=(X_val_seq, y_val_seq),
+        epochs=CONFIG['model']['epochs'],
+        batch_size=CONFIG['model']['batch_size'],
+        callbacks=callbacks,
+        verbose=1
+    )
+
+    # Load best model
+    if os.path.exists('best_model.h5'):
+        model = load_model('best_model.h5', custom_objects={'TemporalAttention': TemporalAttention})
+        print("✅ Loaded best model from best_model.h5")
+
+    # Evaluate on test set
+    print("\n" + "="*70)
+    print("FINAL EVALUATION")
+    print("="*70)
+
+    y_train_pred = model.predict(X_train_seq, verbose=0).ravel()
+    y_val_pred = model.predict(X_val_seq, verbose=0).ravel()
+    y_test_pred = model.predict(X_test_seq, verbose=0).ravel()
+
+    # Inverse transform
+    y_train_orig = preprocessor.scaler_Y.inverse_transform(y_train_seq.reshape(-1, 1)).ravel()
+    y_val_orig = preprocessor.scaler_Y.inverse_transform(y_val_seq.reshape(-1, 1)).ravel()
+    y_test_orig = preprocessor.scaler_Y.inverse_transform(y_test_seq.reshape(-1, 1)).ravel()
+
+    y_train_pred_orig = preprocessor.scaler_Y.inverse_transform(y_train_pred.reshape(-1, 1)).ravel()
+    y_val_pred_orig = preprocessor.scaler_Y.inverse_transform(y_val_pred.reshape(-1, 1)).ravel()
+    y_test_pred_orig = preprocessor.scaler_Y.inverse_transform(y_test_pred.reshape(-1, 1)).ravel()
+
+    train_metrics = calculate_metrics(y_train_orig, y_train_pred_orig)
+    val_metrics = calculate_metrics(y_val_orig, y_val_pred_orig)
+    test_metrics = calculate_metrics(y_test_orig, y_test_pred_orig)
+
+    print(f"\n{'Metric':<15} {'Train':<12} {'Val':<12} {'Test':<12}")
+    print("-"*55)
+    for metric in ['RMSE', 'MAE', 'NSE', 'Willmott_d', 'PBIAS', 'RSR', 'R2']:
+        print(f"{metric:<15} {train_metrics[metric]:<12.4f} {val_metrics[metric]:<12.4f} {test_metrics[metric]:<12.4f}")
+
+    # Save results
+    results = {
+        'train': train_metrics,
+        'val': val_metrics,
+        'test': test_metrics
+    }
+    with open('results.json', 'w') as f:
+        json.dump(results, f, indent=2)
+
+    # Save predictions
+    pred_df = pd.DataFrame({
+        'Actual': y_test_orig,
+        'Predicted': y_test_pred_orig,
+        'Residual': y_test_orig - y_test_pred_orig
+    })
+    pred_df.to_csv('test_predictions.csv', index=False)
+
+    # Save training history
+    pd.DataFrame(history.history).to_csv('training_history.csv', index=False)
+
+    # Save IVMD convergence
+    if hasattr(preprocessor.ivmd_predictor, 'convergence_history'):
+        pd.DataFrame(preprocessor.ivmd_predictor.convergence_history).to_csv('ivmd_convergence.csv')
+
+    # Generate figures
+    print("\nGenerating figures...")
+    save_figures(
+        history,
+        goa.convergence_history if hasattr(goa, 'convergence_history') else None,
+        preprocessor.ivmd_predictor.convergence_history if hasattr(preprocessor, 'ivmd_predictor') else None,
+        y_test_orig, y_test_pred_orig,
+        save_dir=CONFIG['saving']['figures_dir']
+    )
+
+    # Save model
+    model.save('final_model.h5')
+    print("✅ Model saved to final_model.h5")
+
+    print("\n" + "="*70)
+    print("✅ PIPELINE COMPLETED SUCCESSFULLY!")
+    print(f"   Finished: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print("="*70)
+
+# EXECUTION
+if __name__ == "__main__":
+    main()
