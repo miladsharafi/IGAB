@@ -1,8 +1,4 @@
 """
-IVMD-GOA-AttTCN-BiGRU: Improved Variational Mode Decomposition with
-Grasshopper Optimization Algorithm and Attention-based Temporal
-Convolutional Network - Bidirectional GRU Hybrid Model
-
 Version: 2.0
 Author: Dr. Milad Sharafi
 Date: 04/01/2026
@@ -39,9 +35,7 @@ from datetime import datetime
 import warnings
 warnings.filterwarnings('ignore')
 
-# ============================================================================
-# CONFIGURATION (config.yaml)
-# ============================================================================
+# CONFIGURATION
 CONFIG = {
     'seed': 42,
     'data': {
@@ -107,9 +101,7 @@ for dir_name in [CONFIG['saving']['models_dir'], CONFIG['saving']['logs_dir'],
                  CONFIG['saving']['results_dir'], CONFIG['saving']['figures_dir']]:
     os.makedirs(dir_name, exist_ok=True)
 
-# ============================================================================
-# 1. IMPROVED VMD ON PREDICTORS (NEW)
-# ============================================================================
+# 1. IMPROVED VMD ON PREDICTORS
 class IVMD_Predictor:
     """
     IVMD applied to each predictor time series separately
@@ -212,9 +204,7 @@ class IVMD_Predictor:
 
         return X_augmented
 
-# ============================================================================
-# 2. TRUE TCN RESIDUAL BLOCK (NEW - Correct Implementation)
-# ============================================================================
+# 2. TCN RESIDUAL BLOCK
 def tcn_residual_block(x, filters, kernel_size=3, dilation_rate=1, dropout_rate=0.2, l2_reg=1e-4):
     """
     True TCN residual block:
@@ -263,9 +253,7 @@ def tcn_residual_block(x, filters, kernel_size=3, dilation_rate=1, dropout_rate=
 
     return output
 
-# ============================================================================
-# 3. ATTTCN-BIGRU WITH TRUE RESIDUAL BLOCKS (UPDATED)
-# ============================================================================
+# 3. ATTTCN-BIGRU WITH TRUE RESIDUAL BLOCKS
 def build_model(input_shape, filters=32, kernel_size=3, gru_units=32,
                 dropout_rate=0.2, learning_rate=1e-3, l2_reg=1e-4):
     """
@@ -357,9 +345,7 @@ def build_model(input_shape, filters=32, kernel_size=3, gru_units=32,
 
     return model
 
-# ============================================================================
 # 4. GOA FOR HYPERPARAMETER OPTIMIZATION (UPDATED)
-# ============================================================================
 class GOA_Hyperopt:
     """
     GOA for hyperparameter optimization (NOT weight optimization)
@@ -558,9 +544,7 @@ class GOA_Hyperopt:
 
         return self.best_hyperparams
 
-# ============================================================================
 # 5. REPEATED CROSS-VALIDATION WITH BOOTSTRAP (NEW)
-# ============================================================================
 def repeated_cv_with_bootstrap(X, y, preprocessor, n_splits=5, n_repeats=3,
                                 n_bootstrap=100, config=None):
     """
@@ -697,9 +681,7 @@ def repeated_cv_with_bootstrap(X, y, preprocessor, n_splits=5, n_repeats=3,
 
     return cv_summary, fold_results
 
-# ============================================================================
 # 6. EVALUATION METRICS
-# ============================================================================
 def calculate_metrics(y_true, y_pred):
     """Comprehensive evaluation metrics"""
     y_true = np.asarray(y_true, dtype=np.float64).flatten()
@@ -762,9 +744,7 @@ def calculate_metrics(y_true, y_pred):
         'RSR': rsr, 'MAPE': mape
     }
 
-# ============================================================================
-# 7. TIME SERIES PREPROCESSOR (UPDATED)
-# ============================================================================
+# 7. TIME SERIES PREPROCESSOR
 class TimeSeriesPreprocessor:
     """
     Time series preprocessing with IVMD on predictors
@@ -829,9 +809,7 @@ class TimeSeriesPreprocessor:
 
         return self.create_sequences(X_augmented, y_scaled)
 
-# ============================================================================
-# 8. PLOTTING FUNCTIONS (NEW)
-# ============================================================================
+# 8. PLOTTING FUNCTIONS
 def save_figures(history, goa_history, ivmd_convergence, y_true, y_pred, save_dir='figures'):
     """Save all training and evaluation figures"""
     os.makedirs(save_dir, exist_ok=True)
@@ -937,9 +915,7 @@ def save_figures(history, goa_history, ivmd_convergence, y_true, y_pred, save_di
 
     print(f"Figures saved to {save_dir}/")
 
-# ============================================================================
 # 9. MAIN PIPELINE
-# ============================================================================
 def main():
     """Main execution pipeline"""
 
@@ -1171,8 +1147,6 @@ def main():
     print(f"   Finished: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print("="*70)
 
-# ============================================================================
 # EXECUTION
-# ============================================================================
 if __name__ == "__main__":
     main()
